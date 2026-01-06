@@ -1,13 +1,13 @@
 # LLM Caching
 
-A Redis-based caching library for PydanticAI LLM agents with cost tracking support.
+A caching library for PydanticAI LLM agents with **Redis** and **SQLite** support, plus cost tracking.
 
 Caching responses is particularly useful in testing and development scenarios.
 
 Typically for tests, developers mock LLM results to avoid latency and cost issues. However this can
 result in tests not detecting incorrect schemas for mocked data nor potential changes in LLM response schemas.
 
-A cached response allows us to run the same prompts time and again without the cost or latency while being 
+A cached response allows us to run the same prompts time and again without the cost or latency while being
 sure of real-world LLM responses.
 
 Simply use `cached_agent_run` (async) or `cached_agent_run_sync` (sync) as a drop-in replacements for PydanticAI's `agent.run()` and `agent.run_sync()` respectively, to add support for caching, rate-limiting, and cost tracking.
@@ -18,7 +18,7 @@ NOTE: `cached_agent_run` and `cached_agent_run_sync` always return the complete 
 
 ## Features
 
-- Redis-based caching for PydanticAI Agent responses
+- **Multiple storage backends**: Redis for production, SQLite for local development
 - Flexible expense tracking
 - Rate limit handling with exponential backoff
 - Customizable cost tables for different models
@@ -28,12 +28,47 @@ NOTE: `cached_agent_run` and `cached_agent_run_sync` always return the complete 
 ## Installation
 
 ```bash
+# Basic installation (SQLite storage only)
 pip install pyai-caching
+
+# With Redis support
+pip install pyai-caching[redis]
 ```
 
 ## Quick Start
 
-Set an Environment variable to point to your redis cache:
+### Using SQLite (no external dependencies)
+
+SQLite storage requires no external services - perfect for local development.
+
+```python
+from pydantic import BaseModel
+from pydantic_ai import Agent
+from pyai_caching import cached_agent_run
+from pyai_caching.storage import SQLiteStorage
+
+class UserProfile(BaseModel):
+    name: str
+    age: int
+
+agent = Agent(model="anthropic:claude-3-5-haiku-latest", output_type=UserProfile)
+
+# Create SQLite storage (auto-creates .cache/pyai_cache.db)
+storage = SQLiteStorage()
+
+result = await cached_agent_run(
+    agent=agent,
+    prompt="Extract profile from: I'm Alex, 30 years old",
+    task_name="profile",
+    storage=storage,
+)
+
+print(result.output)  # UserProfile(name='Alex', age=30)
+```
+
+### Using Redis (for production)
+
+Set an environment variable to point to your Redis cache:
 ```bash
 export LLM_CACHE_REDIS_URL="redis://localhost:6379/0"
 ```
@@ -82,6 +117,67 @@ print(result.cost)   # The cost of the request
 ```
 
 ## Configuration
+
+### Storage Backends
+
+The library supports multiple storage backends through a unified interface:
+
+#### SQLite Storage (Default for local development)
+
+```python
+from pyai_caching.storage import SQLiteStorage
+
+# Default path: .cache/pyai_cache.db
+storage = SQLiteStorage()
+
+# Custom path
+storage = SQLiteStorage(db_path="my_cache/llm_cache.db")
+
+# Use as context manager for automatic cleanup
+with SQLiteStorage() as storage:
+    result = await cached_agent_run(
+        agent=agent,
+        prompt="Hello",
+        task_name="chat",
+        storage=storage
+    )
+
+# Maintenance operations
+storage.cleanup_expired()  # Remove expired entries
+stats = storage.get_stats()  # Get cache statistics
+```
+
+#### Redis Storage (Recommended for production)
+
+```python
+from pyai_caching.storage import RedisStorage
+
+# From environment variable LLM_CACHE_REDIS_URL
+storage = RedisStorage()
+
+# Explicit URL
+storage = RedisStorage(redis_url="redis://localhost:6379/0")
+
+result = await cached_agent_run(
+    agent=agent,
+    prompt="Hello",
+    task_name="chat",
+    storage=storage
+)
+```
+
+#### Backward Compatibility
+
+When no `storage` parameter is provided, the library defaults to Redis using the `LLM_CACHE_REDIS_URL` environment variable:
+
+```python
+# This still works (uses Redis from environment variable)
+result = await cached_agent_run(
+    agent=agent,
+    prompt="Hello",
+    task_name="chat"
+)
+```
 
 ### Redis Configuration
 
@@ -170,6 +266,36 @@ result = await cached_agent_run(
 
 ## Migration Guide
 
+### Version 0.3.0 Changes
+
+1. **New Storage Backend System**
+   - Added `storage` parameter to `cached_agent_run` and `cached_agent_run_sync`
+   - New `SQLiteStorage` backend for local development (no external dependencies)
+   - New `RedisStorage` backend (explicit Redis configuration)
+   - Backward compatible: omitting `storage` parameter uses Redis from environment variable
+
+2. **Optional Redis Dependency**
+   - Redis is now an optional dependency
+   - Install with `pip install pyai-caching[redis]` for Redis support
+   - Basic installation (`pip install pyai-caching`) includes SQLite support only
+
+Example of using the new storage parameter:
+
+```python
+# SQLite (new)
+from pyai_caching.storage import SQLiteStorage
+storage = SQLiteStorage()
+result = await cached_agent_run(agent=agent, prompt="Hello", task_name="test", storage=storage)
+
+# Redis (explicit - new)
+from pyai_caching.storage import RedisStorage
+storage = RedisStorage(redis_url="redis://localhost:6379")
+result = await cached_agent_run(agent=agent, prompt="Hello", task_name="test", storage=storage)
+
+# Redis (implicit - unchanged, backward compatible)
+result = await cached_agent_run(agent=agent, prompt="Hello", task_name="test")
+```
+
 ### Version 0.2.0 Changes
 
 1. Complete Result Objects
@@ -245,43 +371,4 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for version history. 
-
-## Migration Guide (v0.2.0)
-
-### Breaking Changes
-
-1. Return Value Changes
-   - `cached_agent_run` and `cached_agent_run_sync` now always return the complete result object
-   - The `full_result` parameter has been removed
-   - To access just the data, use `result.output` instead of the result directly
-
-2. Message History Handling
-   - The `transcript_history` parameter has been removed in favor of `message_history`
-   - Message history is now passed directly through kwargs
-   - The `message_converter` parameter has been removed - messages are now handled natively
-
-### Before (v0.1.x)
-```python
-result = await cached_agent_run(
-    agent=agent,
-    transcript_history=[{"role": "user", "content": "Hello"}],
-    prompt="Reply to the user",
-    task_name="chat",
-    message_converter=my_converter,
-    full_result=False
-)
-# result contains just the data
-```
-
-### After (v0.2.0)
-```python
-result = await cached_agent_run(
-    agent=agent,
-    message_history=[{"role": "user", "content": "Hello"}],
-    prompt="Reply to the user",
-    task_name="chat"
-)
-# result contains the full result object
-data = result.output  # Access just the data
-```
+See [CHANGELOG.md](CHANGELOG.md) for version history.

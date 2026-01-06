@@ -3,14 +3,16 @@
 import asyncio
 import pickle
 import random
-from typing import Any, Optional, Dict
+from typing import Any, Optional, Dict, TYPE_CHECKING
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UsageLimitExceeded
 import logging
 from .types import ExpenseRecorder, noop_expense_recorder
-from .config import get_redis_client
 from .costs import ModelCosts, calculate_cost
-from .exceptions import ConnectionError
+from .exceptions import ConnectionError, CacheError
+
+if TYPE_CHECKING:
+    from .storage.base import CacheStorageBackend
 
 log = logging.getLogger(__name__)
 
@@ -135,18 +137,19 @@ async def cached_agent_run(
     initial_wait: float = 1.0,
     expense_recorder: ExpenseRecorder = noop_expense_recorder,
     redis_url: Optional[str] = None,
+    storage: Optional["CacheStorageBackend"] = None,
     custom_costs: Optional[Dict[str, ModelCosts]] = None,
-    skip_cache: bool = False, # Can be used to utilize other uses of this wrapper without caching
+    skip_cache: bool = False,  # Can be used to utilize other uses of this wrapper without caching
     retry_config: Optional[Dict[str, Any]] = None,
     **kwargs: Any
 ) -> Any:
-    """Run an agent with Redis caching and rate limit handling.
-    
+    """Run an agent with caching and rate limit handling.
+
     This function runs a PydanticAI agent with caching support. If a cached result exists
     and hasn't expired, it will be returned. Otherwise, the agent will be run and the
     result cached for future use. The function always returns the complete result object
     from the agent run.
-    
+
     Args:
         agent: The PydanticAI agent to run
         prompt: The prompt to send
@@ -155,40 +158,66 @@ async def cached_agent_run(
         max_wait: Maximum wait time before giving up on rate limits (default: 10s)
         initial_wait: Initial wait time for exponential backoff (default: 1s)
         expense_recorder: Function to record expenses (default: noop)
-        redis_url: Optional Redis URL (defaults to LLM_CACHE_REDIS_URL env var)
+        redis_url: Optional Redis URL (defaults to LLM_CACHE_REDIS_URL env var).
+            Ignored if storage is provided.
+        storage: Optional cache storage backend (RedisStorage or SQLiteStorage).
+            If None, uses RedisStorage with redis_url or LLM_CACHE_REDIS_URL env var.
         custom_costs: Optional dictionary of custom costs per model
         retry_config: Optional retry configuration (defaults to DEFAULT_RETRY_CONFIG)
         **kwargs: Additional arguments passed directly to agent.run
-        
+
     Returns:
         The complete agent run result object
-        
+
     Raises:
         UsageLimitExceeded: If rate limits are hit and max_wait is exceeded
         ConnectionError: If connection errors persist after retries
-        ConfigurationError: If Redis URL is not configured
+        ConfigurationError: If Redis URL is not configured (when using Redis)
         ValueError: If model costs are not found or prompt is empty
+
+    Example with SQLite:
+        from pyai_caching.storage import SQLiteStorage
+
+        storage = SQLiteStorage(db_path=".cache/llm_cache.db")
+        result = await cached_agent_run(
+            agent=my_agent,
+            prompt="Hello",
+            task_name="greeting",
+            storage=storage,
+        )
     """
 
     model_name = _get_model_name(agent)
 
+    # Resolve storage backend
+    cache_storage: Optional["CacheStorageBackend"] = None
     if not skip_cache:
-        redis_client = get_redis_client(redis_url)
-        log.debug(f"Using Redis client with TTL: {ttl} seconds")
+        if storage is not None:
+            cache_storage = storage
+        else:
+            # Default to Redis for backward compatibility
+            from .storage.redis import RedisStorage
+
+            cache_storage = RedisStorage(redis_url=redis_url)
+
+        log.debug(f"Using cache storage {type(cache_storage).__name__} with TTL: {ttl} seconds")
 
         # Try to get from cache
         cache_key = create_cache_key(agent, prompt, **kwargs)
-        cached_result = None # Initialize to None
+        cached_result = None  # Initialize to None
         try:
-            cached_result = redis_client.get(cache_key)
+            cached_result = cache_storage.get(cache_key)
             if cached_result:
                 log.debug(f"Cache hit for key: {cache_key}")
             else:
                 log.debug(f"Cache miss for key: {cache_key}")
-        except Exception as e:
-            log.warning(f"Error getting cache key '{cache_key}' from Redis: {e}")
+        except CacheError as e:
+            log.warning(f"Error getting cache key '{cache_key}': {e}")
             # Treat as cache miss, proceed to agent run
-            
+        except Exception as e:
+            log.warning(f"Unexpected error getting cache key '{cache_key}': {e}")
+            # Treat as cache miss, proceed to agent run
+
         if cached_result:
             try:
                 result = pickle.loads(bytes(cached_result))
@@ -215,15 +244,18 @@ async def cached_agent_run(
             cost = calculate_cost(model_name, result, custom_costs)
             await expense_recorder(model_name, task_name, cost)
 
-            if not skip_cache:
+            if not skip_cache and cache_storage is not None:
                 # Create a cacheable version of the result
                 cacheable_result = CachedResult(
                     output=result.output,
                     usage=result.usage(),
                     model=model_name,
-                    cost=cost
+                    cost=cost,
                 )
-                redis_client.set(cache_key, pickle.dumps(cacheable_result), ex=ttl)
+                try:
+                    cache_storage.set(cache_key, pickle.dumps(cacheable_result), ttl)
+                except Exception as e:
+                    log.warning(f"Error caching result for key '{cache_key}': {e}")
             return result
 
         except UsageLimitExceeded as e:
@@ -269,7 +301,7 @@ def cached_agent_run_sync(
     This is a convenience wrapper that runs cached_agent_run in a new event loop.
     It accepts the same arguments and provides the same functionality, always returning
     the complete result object from the agent run.
-    
+
     Args:
         agent: The PydanticAI agent to run
         prompt: The prompt to send
@@ -282,19 +314,20 @@ def cached_agent_run_sync(
                  - max_wait: Maximum wait time for rate limits (default: 10s)
                  - initial_wait: Initial wait time for backoff (default: 1s)
                  - expense_recorder: Function to record expenses (default: noop)
-                 - redis_url: Optional Redis URL
+                 - redis_url: Optional Redis URL (ignored if storage is provided)
+                 - storage: Optional cache storage backend (RedisStorage or SQLiteStorage)
                  - custom_costs: Optional dictionary of custom costs per model
                  Any other kwargs are passed directly to agent.run
-    
+
     Returns:
         The complete agent run result object containing:
         - data: The typed response data
         - usage: Token usage information
         - metadata: Any additional model-specific metadata
-        
+
     Raises:
         UsageLimitExceeded: If rate limits are hit and max_wait is exceeded
-        ConfigurationError: If Redis URL is not configured
+        ConfigurationError: If Redis URL is not configured (when using Redis)
         ValueError: If model costs are not found or prompt is empty
     """
     return asyncio.run(cached_agent_run(agent, prompt, task_name, *args, **kwargs)) 
