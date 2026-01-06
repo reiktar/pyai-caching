@@ -1,13 +1,13 @@
 [tool.poetry]
 name = "pyai-caching"
-version = "0.2.10"
-description = "Redis-based caching for Pydantic AI LLM agents with cost tracking"
+version = "0.3.0"
+description = "Caching for Pydantic AI LLM agents with Redis and SQLite support"
 authors = ["Andrew de Jonge <talkingtoaj@hotmail.com>"]
 readme = "README.md"
 packages = [{include = "pyai_caching", from = "src"}]
 include = ["src/pyai_caching/py.typed", "src/pyai_caching/*.pyi"]
 license = "MIT"
-keywords = ["llm", "caching", "redis", "ai", "cost-tracking"]
+keywords = ["llm", "caching", "redis", "sqlite", "ai", "cost-tracking"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -21,10 +21,13 @@ classifiers = [
 
 [tool.poetry.dependencies]
 python = "^3.10"
-redis = "*"
+redis = {version = "*", optional = true}
 pydantic = "*"
 typing-extensions = "*"
 pydantic-ai = "*"
+
+[tool.poetry.extras]
+redis = ["redis"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "*"

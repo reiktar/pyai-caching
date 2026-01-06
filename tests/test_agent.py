@@ -136,88 +136,80 @@ async def test_cached_agent_run_missing_redis_url():
 @pytest.mark.asyncio
 async def test_cached_agent_run_cache_error(test_agent: Agent, mock_expense_recorder: AsyncMock, custom_costs, redis_url):
     """Test handling of cache errors."""
-    with patch('pyai_caching.agent.get_redis_client') as mock_get_client:
-        # Use MagicMock for synchronous client
-        mock_client = MagicMock()
-        mock_client.get.side_effect = Exception("Redis error")
-        mock_get_client.return_value = mock_client
-        
-        # Should still work even if cache fails
-        result = await cached_agent_run(
-            agent=test_agent,
-            prompt="test prompt",
-            task_name="test",
-            expense_recorder=mock_expense_recorder,
-            redis_url=redis_url,
-            custom_costs=custom_costs
-        )
-        
-        # Check result type and attributes
-        assert isinstance(result.output, MockResultData)
-        assert isinstance(result.output.response, str)
-        assert isinstance(result.output.confidence, float)
+    # Create a mock storage that raises errors on get
+    mock_storage = MagicMock()
+    mock_storage.get.side_effect = Exception("Storage error")
+    mock_storage.set = MagicMock()  # set should still work
+
+    # Should still work even if cache get fails
+    result = await cached_agent_run(
+        agent=test_agent,
+        prompt="test prompt",
+        task_name="test",
+        expense_recorder=mock_expense_recorder,
+        storage=mock_storage,
+        custom_costs=custom_costs,
+    )
+
+    # Check result type and attributes
+    assert isinstance(result.output, MockResultData)
+    assert isinstance(result.output.response, str)
+    assert isinstance(result.output.confidence, float)
 
 @pytest.mark.asyncio
 async def test_cached_agent_run_custom_ttl(test_agent: Agent, mock_expense_recorder: AsyncMock, custom_costs, redis_url):
     """Test custom TTL setting."""
-    with patch('pyai_caching.agent.get_redis_client') as mock_get_client:
-        # Use MagicMock for synchronous client
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-    
-        await cached_agent_run(
-           agent=test_agent,
-           prompt="test prompt",
-           task_name="test",
-           expense_recorder=mock_expense_recorder,
-           redis_url=redis_url,
-           custom_costs=custom_costs,
-           ttl=60
-        )
-        
-        # Assert Redis client was called with correct TTL
-        mock_client.set.assert_called_once()
-        # Check the 'ex' keyword argument passed to set()
-        args, kwargs = mock_client.set.call_args
-        assert kwargs.get('ex') == 60
+    # Create a mock storage
+    mock_storage = MagicMock()
+    mock_storage.get.return_value = None  # Cache miss
+
+    await cached_agent_run(
+        agent=test_agent,
+        prompt="test prompt",
+        task_name="test",
+        expense_recorder=mock_expense_recorder,
+        storage=mock_storage,
+        custom_costs=custom_costs,
+        ttl=60,
+    )
+
+    # Assert storage.set was called with correct TTL
+    mock_storage.set.assert_called_once()
+    # Check the ttl_seconds argument passed to set()
+    args, kwargs = mock_storage.set.call_args
+    assert args[2] == 60, f"Expected TTL of 60, got {args[2]}"
 
 @pytest.mark.asyncio
 async def test_cached_agent_run_corrupted_cache(test_agent: Agent, mock_expense_recorder: AsyncMock, custom_costs, redis_url):
     """Test handling of corrupted cache data."""
-    with patch('pyai_caching.agent.get_redis_client') as mock_get_client, \
-         patch.object(test_agent, 'run', new_callable=AsyncMock) as mock_agent_run:
-        
-        # Setup Redis mock
-        mock_client = MagicMock()
-        mock_client.get.return_value = b'corrupted data'
-        mock_get_client.return_value = mock_client
-        
+    # Create a mock storage that returns corrupted data
+    mock_storage = MagicMock()
+    mock_storage.get.return_value = b"corrupted data"  # Not valid pickle
+
+    with patch.object(test_agent, "run", new_callable=AsyncMock) as mock_agent_run:
         # Setup agent.run mock to return a valid MockResultData structure
         # This uses the conftest MockUsage/MockResult structure for consistency
         usage = MockUsage(request_tokens=10, response_tokens=5)
         # Construct the expected result structure (MockResultData)
         expected_data = MockResultData(response="mock response", confidence=0.9)
         # Mock the full ModelResponse structure that agent.run returns
-        mock_agent_run.return_value = MockResult(
-            output=expected_data, 
-            usage=usage
-        )
-        
+        mock_agent_run.return_value = MockResult(output=expected_data, usage=usage)
+
         # Should fall back to running the mocked agent
         result = await cached_agent_run(
             agent=test_agent,
             prompt="test prompt",
             task_name="test",
             expense_recorder=mock_expense_recorder,
-            redis_url=redis_url,
+            storage=mock_storage,
             custom_costs=custom_costs,
-            ttl=60
+            ttl=60,
         )
-        
+
         # Check result type and attributes (should match the mocked agent.run response)
         assert isinstance(result.output, MockResultData)
         assert result.output == expected_data
-        mock_agent_run.assert_awaited_once() # Verify agent.run was called
+        mock_agent_run.assert_awaited_once()  # Verify agent.run was called
 
 # Test for the synchronous wrapper
 def test_cached_agent_run_sync_basic(test_agent: Agent, mock_expense_recorder: AsyncMock, custom_costs, redis_url):
